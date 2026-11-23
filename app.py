@@ -4,7 +4,7 @@ Install: python -m pip install pandas streamlit
 UI:      streamlit run manual_basis_coverage_language.py
 CLI:     python manual_basis_coverage_language.py --csv urls.csv --basis 'thanks*giving' --output coverage.csv
 
-Output: stripped url, imp, rev, matching basis.
+Output: stripped url, imp, rev, matching basis, language code.
 Wildcard-separated fragments retain the original coverage matcher (including
 reordered fragments, common URL plurals and exact ~word~ locks). Additionally,
 a wildcard may consume zero characters: thanks*giving matches thanksgiving.
@@ -14,7 +14,7 @@ cold~coffee matches coldcoffee/cold-coffee, but not cold-brew-coffee.
 The lowest numeric priority wins; ties prefer the longer normalized basis.
 Each CSV row's KBB Selected Language must equal the basis language code before
 URL matching. Codes are trimmed and compared in uppercase. Blank or unknown
-CSV languages do not match any basis. Output remains exactly four columns.
+CSV languages do not match any basis. Each output row retains its KBB language.
 This file needs no shared database or other application files.
 """
 import argparse
@@ -32,7 +32,8 @@ from urllib.parse import unquote, urlsplit
 
 import pandas as pd
 
-OUTPUT_COLUMNS = ["stripped url", "imp", "rev", "matching basis"]
+MATCH_COLUMNS = ["stripped url", "imp", "rev", "matching basis"]
+OUTPUT_COLUMNS = MATCH_COLUMNS + ["language code"]
 NO_MATCH = "No Matching Basis"
 
 def normalize_search_text(text):
@@ -449,6 +450,8 @@ def create_report(prepared_urls, bases, selected_languages=None, excluded_bases=
         raise ValueError("Prepared URL rows must include KBB Selected Language.")
     output = prepared_urls[["stripped url", "imp", "rev"]].reset_index(drop=True).copy()
     output["matching basis"] = NO_MATCH
+    languages = prepared_urls["KBB Selected Language"].reset_index(drop=True).map(normalize_language)
+    output["language code"] = languages.to_numpy()
     if output.empty:
         return output
     catalog = bases.copy(deep=False)
@@ -459,7 +462,6 @@ def create_report(prepared_urls, bases, selected_languages=None, excluded_bases=
     excluded = set(excluded_bases)
     if excluded:
         catalog = catalog.loc[~catalog["basis"].isin(excluded)]
-    languages = prepared_urls["KBB Selected Language"].reset_index(drop=True).map(normalize_language)
     available = {language: rows for language, rows in catalog.groupby("language", sort=False)}
     for language, positions in languages.groupby(languages, sort=False).indices.items():
         matching_bases = available.get(language) if language else None
@@ -512,7 +514,7 @@ def _create_language_report(prepared_urls, bases, selected_languages=None, exclu
                 winner = candidate
                 break
         rows.append((url, impressions, revenue, records[winner].basis if winner is not None else NO_MATCH))
-    return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+    return pd.DataFrame(rows, columns=MATCH_COLUMNS)
 
 
 def run_ui():
@@ -520,7 +522,7 @@ def run_ui():
     st.set_page_config(page_title="Manual Basis Coverage", layout="wide")
     st.title("Manual Basis Coverage")
     st.caption("Upload a URL CSV and enter your own bases. The lowest priority wins (1000 before 2000); ties prefer the longer basis. Blank priorities catch last. * can skip characters or words: thanks*giving catches thanksgiving and thanks-giving. ~ links neighboring terms in the given order, allowing separators or joined spelling: ~cold~brew catches cold-brew and coldbrew; cold~coffee does not catch cold-brew-coffee. A standalone ~word~ locks an exact word. URL matching ignores capitalization; output preserves your basis labels.")
-    st.caption("First, each CSV row's KBB Selected Language must match the basis Language Code. Only then is its URL checked. Codes such as en and EN are equivalent. Blank, Not categorized and unavailable languages remain No Matching Basis. The same URL in different languages stays in separate rows.")
+    st.caption("First, each CSV row's KBB Selected Language must match the basis Language Code. Only then is its URL checked. Codes such as en and EN are equivalent. Blank, Not categorized and unavailable languages remain No Matching Basis. The same URL in different languages stays in separate rows, with an uppercase language code in the output.")
     upload = st.file_uploader("URL performance CSV", type=["csv"])
     if upload is None:
         st.info("Choose a CSV containing URLs, KBB Selected Language, and optional impressions/revenue columns.")
@@ -593,7 +595,7 @@ def run_ui():
         languages = sorted(bases.language.unique())
         selected_languages = st.multiselect("Basis languages to include", languages, default=languages)
         excluded = st.multiselect("Exclude bases (optional)", list(dict.fromkeys(bases.basis)), default=[])
-        signature = hashlib.sha256((repr(input_key) + bases.to_json() + repr(selected_languages) + repr(excluded)).encode()).hexdigest()
+        signature = hashlib.sha256(("language-output-v2" + repr(input_key) + bases.to_json() + repr(selected_languages) + repr(excluded)).encode()).hexdigest()
         if st.button("Check Coverage", type="primary", disabled=prepared.empty or not selected_languages):
             st.session_state.pop("manual_result", None)
             st.session_state.pop("manual_download", None)
