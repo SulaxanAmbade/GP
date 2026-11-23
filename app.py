@@ -1,8 +1,8 @@
 """Standalone coverage report for a URL CSV and user-supplied bases.
 
 Install: python -m pip install pandas streamlit
-UI:      streamlit run manual_basis_coverage_fast.py
-CLI:     python manual_basis_coverage_fast.py --csv urls.csv --basis 'thanks*giving' --output coverage.csv
+UI:      streamlit run manual_basis_coverage_language.py
+CLI:     python manual_basis_coverage_language.py --csv urls.csv --basis 'thanks*giving' --output coverage.csv
 
 Output: stripped url, imp, rev, matching basis.
 Wildcard-separated fragments retain the original coverage matcher (including
@@ -12,7 +12,9 @@ Within a fragment, ~ joins ordered neighboring terms with optional separators:
 cold~coffee matches coldcoffee/cold-coffee, but not cold-brew-coffee.
 ~cold~brew matches coldbrew/cold-brew; ~brew~cold preserves the reverse order.
 The lowest numeric priority wins; ties prefer the longer normalized basis.
-Language codes filter user-supplied bases; labels retain the entered spelling.
+Each CSV row's KBB Selected Language must equal the basis language code before
+URL matching. Codes are trimmed and compared in uppercase. Blank or unknown
+CSV languages do not match any basis. Output remains exactly four columns.
 This file needs no shared database or other application files.
 """
 import argparse
@@ -242,10 +244,18 @@ def read_csv_bytes(raw, nrows=None, usecols=None):
     raise ValueError(f"Could not read CSV: {last_error}")
 
 
-def prepare_urls(frame, url_column, impressions_column=None, revenue_column=None):
+def normalize_language(value):
+    return text_value(value).upper()
+
+
+def prepare_urls(frame, url_column, impressions_column=None, revenue_column=None, language_column=None):
     if url_column not in frame:
         raise ValueError("Choose a valid URL column.")
+    language_column = language_column or suggested_column(frame.columns, ["KBB Selected Language"])
+    if language_column is None or language_column not in frame:
+        raise ValueError("Choose the CSV column containing KBB Selected Language. Language is required before matching.")
     data = pd.DataFrame({"stripped url": frame[url_column].map(text_value)})
+    data["KBB Selected Language"] = frame[language_column].map(normalize_language)
     data["imp"] = coerce_metric(frame[impressions_column]) if impressions_column else 0
     data["rev"] = coerce_metric(frame[revenue_column]) if revenue_column else 0.0
     if data[["imp", "rev"]].isin([float("inf"), float("-inf")]).any().any():
@@ -255,7 +265,8 @@ def prepare_urls(frame, url_column, impressions_column=None, revenue_column=None
         "report total stripped url (others)", "grand total stripped url (others)"})
     removed = int(totals.sum())
     data = data.loc[~totals & data["stripped url"].ne("")]
-    data = data.groupby("stripped url", as_index=False, sort=False)[["imp", "rev"]].sum()
+    # The same URL in EN and FR must never share a candidate list or metrics.
+    data = data.groupby(["stripped url", "KBB Selected Language"], as_index=False, sort=False)[["imp", "rev"]].sum()
     return data, removed
 
 
@@ -433,6 +444,33 @@ def _joined_candidates(searchable, index, ranks, best_rank):
 
 
 def create_report(prepared_urls, bases, selected_languages=None, excluded_bases=()):
+    """Filter by each CSV row's KBB language first, then evaluate URL coverage."""
+    if "KBB Selected Language" not in prepared_urls:
+        raise ValueError("Prepared URL rows must include KBB Selected Language.")
+    output = prepared_urls[["stripped url", "imp", "rev"]].reset_index(drop=True).copy()
+    output["matching basis"] = NO_MATCH
+    if output.empty:
+        return output
+    catalog = bases.copy(deep=False)
+    catalog = catalog.assign(language=catalog["language"].map(normalize_language))
+    if selected_languages is not None:
+        selected = {normalize_language(value) for value in selected_languages}
+        catalog = catalog.loc[catalog["language"].isin(selected)]
+    excluded = set(excluded_bases)
+    if excluded:
+        catalog = catalog.loc[~catalog["basis"].isin(excluded)]
+    languages = prepared_urls["KBB Selected Language"].reset_index(drop=True).map(normalize_language)
+    available = {language: rows for language, rows in catalog.groupby("language", sort=False)}
+    for language, positions in languages.groupby(languages, sort=False).indices.items():
+        matching_bases = available.get(language) if language else None
+        if matching_bases is None or matching_bases.empty:
+            continue
+        matched = _create_language_report(output.iloc[positions], matching_bases)
+        output.iloc[positions, output.columns.get_loc("matching basis")] = matched["matching basis"].to_numpy()
+    return output[OUTPUT_COLUMNS]
+
+
+def _create_language_report(prepared_urls, bases, selected_languages=None, excluded_bases=()):
     """Return the requested four columns, with exactly one winning basis per URL."""
     catalog = bases
     if selected_languages is not None:
@@ -482,9 +520,10 @@ def run_ui():
     st.set_page_config(page_title="Manual Basis Coverage", layout="wide")
     st.title("Manual Basis Coverage")
     st.caption("Upload a URL CSV and enter your own bases. The lowest priority wins (1000 before 2000); ties prefer the longer basis. Blank priorities catch last. * can skip characters or words: thanks*giving catches thanksgiving and thanks-giving. ~ links neighboring terms in the given order, allowing separators or joined spelling: ~cold~brew catches cold-brew and coldbrew; cold~coffee does not catch cold-brew-coffee. A standalone ~word~ locks an exact word. URL matching ignores capitalization; output preserves your basis labels.")
+    st.caption("First, each CSV row's KBB Selected Language must match the basis Language Code. Only then is its URL checked. Codes such as en and EN are equivalent. Blank, Not categorized and unavailable languages remain No Matching Basis. The same URL in different languages stays in separate rows.")
     upload = st.file_uploader("URL performance CSV", type=["csv"])
     if upload is None:
-        st.info("Choose a CSV containing URLs and optional impressions/revenue columns.")
+        st.info("Choose a CSV containing URLs, KBB Selected Language, and optional impressions/revenue columns.")
         return
     try:
         raw = upload.getvalue()
@@ -496,7 +535,7 @@ def run_ui():
         columns = old_headers[1]
         if not columns:
             raise ValueError("The uploaded CSV has no columns.")
-        mapping = st.columns(3)
+        mapping = st.columns(4)
         suggested_url = suggested_column(columns, ["stripped url", "url", "urls", "page url", "page"])
         with mapping[0]:
             url_column = st.selectbox("URL column", columns, index=columns.index(suggested_url) if suggested_url else 0, key=f"url_{digest}")
@@ -508,11 +547,19 @@ def run_ui():
                 suggested = suggested_column(columns, aliases)
                 selected_metrics.append(st.selectbox(label, optionals, index=optionals.index(suggested),
                     format_func=lambda value: "Not supplied (use 0)" if value is None else value, key=f"{label}_{digest}"))
-        input_key = (digest, url_column, *selected_metrics)
+        with mapping[3]:
+            suggested_language = suggested_column(columns, ["KBB Selected Language"])
+            language_column = st.selectbox("KBB Selected Language column", optionals,
+                index=optionals.index(suggested_language),
+                format_func=lambda value: "Select language column" if value is None else value,
+                key=f"kbb_language_{digest}")
+        if language_column is None:
+            raise ValueError("Select KBB Selected Language before checking coverage.")
+        input_key = (digest, url_column, *selected_metrics, language_column)
         saved_input = st.session_state.get("manual_prepared_input")
         if saved_input is None or saved_input[0] != input_key:
-            wanted = list(dict.fromkeys([url_column] + [column for column in selected_metrics if column]))
-            prepared, removed = prepare_urls(read_csv_bytes(raw, usecols=wanted), url_column, *selected_metrics)
+            wanted = list(dict.fromkeys([url_column, language_column] + [column for column in selected_metrics if column]))
+            prepared, removed = prepare_urls(read_csv_bytes(raw, usecols=wanted), url_column, *selected_metrics, language_column)
             saved_input = (input_key, prepared, removed)
             st.session_state["manual_prepared_input"] = saved_input
         _, prepared, removed = saved_input
@@ -586,6 +633,7 @@ def run_cli():
     parser.add_argument("--url-column")
     parser.add_argument("--imp-column")
     parser.add_argument("--rev-column")
+    parser.add_argument("--kbb-language-column", "--language-column", dest="kbb_language_column", help="CSV language column; defaults to KBB Selected Language")
     parser.add_argument("--default-language", default="EN")
     parser.add_argument("--language", action="append", help="Included basis language; repeat for multiple languages")
     parser.add_argument("--full-patterns", action="store_true", help="Values are full domain*basis url_patterns")
@@ -598,10 +646,13 @@ def run_cli():
         url_column = args.url_column or suggested_column(columns, ["stripped url", "url", "urls", "page url"])
         imp_column = args.imp_column or suggested_column(columns, ["imp", "keyword impressions", "impressions"])
         rev_column = args.rev_column or suggested_column(columns, ["rev", "revenue", "keyword revenue"])
+        language_column = args.kbb_language_column or suggested_column(columns, ["KBB Selected Language"])
         if url_column is None:
             raise ValueError("Could not detect the URL column; specify --url-column.")
-        wanted = list(dict.fromkeys([url_column] + [value for value in (imp_column, rev_column) if value]))
-        prepared, removed = prepare_urls(read_csv_bytes(raw, usecols=wanted), url_column, imp_column, rev_column)
+        if language_column is None:
+            raise ValueError("KBB Selected Language is required; specify --kbb-language-column if its name differs.")
+        wanted = list(dict.fromkeys([url_column, language_column] + [value for value in (imp_column, rev_column) if value]))
+        prepared, removed = prepare_urls(read_csv_bytes(raw, usecols=wanted), url_column, imp_column, rev_column, language_column)
         entered = read_csv_bytes(args.bases_csv.read_bytes()) if args.bases_csv else pd.DataFrame({"Basis": args.basis})
         bases = prepare_bases(entered, args.default_language, "Full url_pattern" if args.full_patterns else "Basis")
         if args.language and not {value.upper() for value in args.language}.issubset(set(bases.language)):
@@ -623,5 +674,5 @@ if __name__ == "__main__":
         except ModuleNotFoundError as error:
             if error.name != "streamlit":
                 raise
-            raise SystemExit("Install Streamlit with: python -m pip install pandas streamlit\nThen run: streamlit run manual_basis_coverage_fast.py\nOr use CLI mode: python manual_basis_coverage_fast.py --help")
+            raise SystemExit("Install Streamlit with: python -m pip install pandas streamlit\nThen run: streamlit run manual_basis_coverage_language.py\nOr use CLI mode: python manual_basis_coverage_language.py --help")
 
